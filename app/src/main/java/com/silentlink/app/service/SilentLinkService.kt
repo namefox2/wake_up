@@ -26,12 +26,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 
 class SilentLinkService : Service() {
 
@@ -162,52 +164,60 @@ class SilentLinkService : Service() {
             runCatching { repository.updateVolumeStatus(myUid, audioManager.getCurrentVolumeLevel()) }
             var backoffMs = 5_000L
             while (isActive) {
-                val failed = runCatching {
-                    repository.observeMyCommands(myUid).collect { commands ->
-                        commands["setVolume"]?.let { raw ->
-                            val levelName = raw as? String ?: return@let
-                            // setVolumeAt: 발송 시각 — 이미 처리한 명령이면 재시작 후 재수신된 것
-                            val sentAt = (commands["setVolumeAt"] as? Long) ?: 0L
-                            if (sentAt > 0) {
-                                val processedAt = servicePrefs.getLong(KEY_LAST_CMD_SENT_AT, 0L)
-                                if (sentAt <= processedAt) {
+                val failed = try {
+                    withTimeout(10 * 60 * 1000L) {
+                        repository.observeMyCommands(myUid).collect { commands ->
+                            commands["setVolume"]?.let { raw ->
+                                val levelName = raw as? String ?: return@let
+                                // setVolumeAt: 발송 시각 — 이미 처리한 명령이면 재시작 후 재수신된 것
+                                val sentAt = (commands["setVolumeAt"] as? Long) ?: 0L
+                                if (sentAt > 0) {
+                                    val processedAt = servicePrefs.getLong(KEY_LAST_CMD_SENT_AT, 0L)
+                                    if (sentAt <= processedAt) {
+                                        runCatching { repository.deleteCommands(myUid, "setVolume", "setVolumeAt") }
+                                        return@let
+                                    }
+                                }
+                                val level = runCatching {
+                                    VolumeLevel.valueOf(levelName)
+                                }.getOrNull() ?: return@let
+
+                                // 방해금지 시간 중 수신된 명령은 무시하고 삭제
+                                val dndConfig = DndPrefs.load(this@SilentLinkService)
+                                if (dndManager.isInDndTime(dndConfig)) {
                                     runCatching { repository.deleteCommands(myUid, "setVolume", "setVolumeAt") }
                                     return@let
                                 }
-                            }
-                            val level = runCatching {
-                                VolumeLevel.valueOf(levelName)
-                            }.getOrNull() ?: return@let
 
-                            // 방해금지 시간 중 수신된 명령은 무시하고 삭제
-                            val dndConfig = DndPrefs.load(this@SilentLinkService)
-                            if (dndManager.isInDndTime(dndConfig)) {
-                                runCatching { repository.deleteCommands(myUid, "setVolume", "setVolumeAt") }
-                                return@let
-                            }
-
-                            val rawRestoreMs = (commands["setVolumeRestoreMs"] as? Long) ?: (5 * 60 * 1000L)
-                            // 0L은 무제한을 의미 (Long.MAX_VALUE로 변환)
-                            val restoreMs = if (rawRestoreMs == 0L) Long.MAX_VALUE else rawRestoreMs
-                            val original = restoreLevel ?: audioManager.getCurrentVolumeLevel()
-                            val ok = audioManager.setVolumeLevel(level)
-                            val actualLevel = audioManager.getCurrentVolumeLevel()
-                            if (ok) {
-                                // 무음 요청인데 실제로는 진동이 된 경우 = DND 권한 없음
-                                if (level == VolumeLevel.MUTE && actualLevel != VolumeLevel.MUTE) {
-                                    showDndPermissionNotification()
+                                val rawRestoreMs = (commands["setVolumeRestoreMs"] as? Long) ?: (5 * 60 * 1000L)
+                                // 0L은 무제한을 의미 (Long.MAX_VALUE로 변환)
+                                val restoreMs = if (rawRestoreMs == 0L) Long.MAX_VALUE else rawRestoreMs
+                                val original = restoreLevel ?: audioManager.getCurrentVolumeLevel()
+                                val ok = audioManager.setVolumeLevel(level)
+                                val actualLevel = audioManager.getCurrentVolumeLevel()
+                                if (ok) {
+                                    // 무음 요청인데 실제로는 진동이 된 경우 = DND 권한 없음
+                                    if (level == VolumeLevel.MUTE && actualLevel != VolumeLevel.MUTE) {
+                                        showDndPermissionNotification()
+                                    }
+                                    scheduleRestore(original, sentAt, restoreMs)
+                                    showVolumeChangedNotification(restoreMs)
+                                    runCatching { repository.updateVolumeStatus(myUid, actualLevel) }
                                 }
-                                scheduleRestore(original, sentAt, restoreMs)
-                                showVolumeChangedNotification(restoreMs)
-                                runCatching { repository.updateVolumeStatus(myUid, actualLevel) }
+                                runCatching { repository.deleteCommands(myUid, "setVolume", "setVolumeAt", "setVolumeRestoreMs") }
                             }
-                            runCatching { repository.deleteCommands(myUid, "setVolume", "setVolumeAt", "setVolumeRestoreMs") }
                         }
                     }
-                }.isFailure
+                    false
+                } catch (_: TimeoutCancellationException) {
+                    // 10분마다 주기적으로 리스너 재구독 — Firebase 연결이 조용히 끊겼을 때 복구
+                    false
+                } catch (e: Exception) {
+                    ServiceLogger.log(this@SilentLinkService, "FIREBASE", "명령 수신 실패, ${backoffMs}ms 후 재시도")
+                    true
+                }
                 if (isActive) {
-                    if (failed) ServiceLogger.log(this@SilentLinkService, "FIREBASE", "명령 수신 실패, ${backoffMs}ms 후 재시도")
-                    delay(if (failed) backoffMs else 2_000L)
+                    delay(if (failed) backoffMs else 500L)
                     backoffMs = if (failed) minOf(backoffMs * 2, 60_000L) else 5_000L
                 }
             }
@@ -219,14 +229,21 @@ class SilentLinkService : Service() {
             val myUid = awaitUserId() ?: return@launch
             var backoffMs = 5_000L
             while (isActive) {
-                val failed = runCatching {
-                    repository.observeAlarms(myUid).collect { alarms ->
-                        lastKnownAlarms = alarms
-                        resyncAlarms()
+                val failed = try {
+                    withTimeout(10 * 60 * 1000L) {
+                        repository.observeAlarms(myUid).collect { alarms ->
+                            lastKnownAlarms = alarms
+                            resyncAlarms()
+                        }
                     }
-                }.isFailure
+                    false
+                } catch (_: TimeoutCancellationException) {
+                    false
+                } catch (e: Exception) {
+                    true
+                }
                 if (isActive) {
-                    delay(if (failed) backoffMs else 2_000L)
+                    delay(if (failed) backoffMs else 500L)
                     backoffMs = if (failed) minOf(backoffMs * 2, 60_000L) else 5_000L
                 }
             }
@@ -236,10 +253,26 @@ class SilentLinkService : Service() {
     private fun startListeningMyAccess() {
         scope.launch {
             val myUid = awaitUserId() ?: return@launch
-            repository.observeAccessAllowed(myUid).collect { allowed ->
-                if (myAccessAllowed != allowed) {
-                    myAccessAllowed = allowed
-                    resyncAlarms()
+            var backoffMs = 5_000L
+            while (isActive) {
+                val failed = try {
+                    withTimeout(10 * 60 * 1000L) {
+                        repository.observeAccessAllowed(myUid).collect { allowed ->
+                            if (myAccessAllowed != allowed) {
+                                myAccessAllowed = allowed
+                                resyncAlarms()
+                            }
+                        }
+                    }
+                    false
+                } catch (_: TimeoutCancellationException) {
+                    false
+                } catch (e: Exception) {
+                    true
+                }
+                if (isActive) {
+                    delay(if (failed) backoffMs else 500L)
+                    backoffMs = if (failed) minOf(backoffMs * 2, 60_000L) else 5_000L
                 }
             }
         }
@@ -314,16 +347,32 @@ class SilentLinkService : Service() {
             val myUid = awaitUserId() ?: return@launch
             var initialized = false
             var prevControllers = emptySet<String>()
-            repository.observeControllers(myUid).collect { uids ->
-                val current = uids.toSet()
-                if (initialized) {
-                    val newOnes = current - prevControllers
-                    if (newOnes.isNotEmpty() && (!audioManager.canSetMute() || !audioManager.canWriteSettings())) {
-                        showPermissionGuideNotification()
+            var backoffMs = 5_000L
+            while (isActive) {
+                val failed = try {
+                    withTimeout(10 * 60 * 1000L) {
+                        repository.observeControllers(myUid).collect { uids ->
+                            val current = uids.toSet()
+                            if (initialized) {
+                                val newOnes = current - prevControllers
+                                if (newOnes.isNotEmpty() && (!audioManager.canSetMute() || !audioManager.canWriteSettings())) {
+                                    showPermissionGuideNotification()
+                                }
+                            }
+                            initialized = true
+                            prevControllers = current
+                        }
                     }
+                    false
+                } catch (_: TimeoutCancellationException) {
+                    false
+                } catch (e: Exception) {
+                    true
                 }
-                initialized = true
-                prevControllers = current
+                if (isActive) {
+                    delay(if (failed) backoffMs else 500L)
+                    backoffMs = if (failed) minOf(backoffMs * 2, 60_000L) else 5_000L
+                }
             }
         }
     }
